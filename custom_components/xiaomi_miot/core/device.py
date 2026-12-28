@@ -204,6 +204,7 @@ class Device(CustomConfigHelper):
     _exclude_miot_properties = None
     _unreadable_properties = None
     _unsub_purge = None
+    _unsub_address = None
 
     def __init__(self, info: DeviceInfo, entry: HassEntry):
         self.data = {}
@@ -251,6 +252,8 @@ class Device(CustomConfigHelper):
 
         if not self._unsub_purge:
             self._unsub_purge = async_track_time_interval(self.hass, self.async_purge_entities, timedelta(hours=12))
+        if not self._unsub_address:
+            self._unsub_address = async_track_time_interval(self.hass, self.async_check_address, timedelta(hours=12))
 
     async def async_refresh_local_device(self):
         """Refresh a local device whose cloud-reported address may have changed."""
@@ -287,6 +290,21 @@ class Device(CustomConfigHelper):
         )
         return True
 
+    async def async_check_address(self, _now):
+        """Keep the address of a device that is polled through the cloud.
+
+        A failing local poll refreshes it, see `update_miot_status`. Without one, a
+        new address would only show when the LAN is needed because the cloud is
+        down, and the cloud is what knows the new one. Only the cloud is asked, a
+        battery powered device is not woken up.
+        """
+        if self.use_local:
+            return
+        try:
+            await self.async_refresh_local_device()
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning('%s: Failed to refresh local connection: %s', self.name, exc)
+
     async def async_unload(self, *, unload_spec=True):
         for coo in self.coordinators:
             await coo.async_shutdown()
@@ -303,6 +321,9 @@ class Device(CustomConfigHelper):
         if self._unsub_purge:
             self._unsub_purge()
             self._unsub_purge = None
+        if self._unsub_address:
+            self._unsub_address()
+            self._unsub_address = None
 
     @cached_property
     def did(self):
