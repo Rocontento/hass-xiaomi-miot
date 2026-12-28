@@ -35,9 +35,13 @@ from . import (
 )
 from .core.utils import (
     DeviceException,
+    filter_customize_overrides,
+    get_builtin_customize_via_entity,
+    get_builtin_customize_via_model,
     get_customize_via_entity,
     get_customize_via_model,
     in_china,
+    sanitize_customize_for_yaml,
     async_analytics_track_event,
 )
 from .core.const import SUPPORTED_DOMAINS, CLOUD_SERVERS, CONF_XIAOMI_CLOUD, HA_VERSION
@@ -147,12 +151,26 @@ class BaseFlowHandler:
         if not self.cloud:
             self.cloud = await MiotCloud.from_token(self.hass, user_input, login=False)
             self.cloud.login_times = 0
+        changed = (
+            self.cloud.username != user_input.get(CONF_USERNAME)
+            or self.cloud.password != user_input.get(CONF_PASSWORD)
+        )
         self.cloud.merger_config(user_input)
+        if changed or (self.context.get('need_verify') and not self.cloud.attrs.get('verify_url')):
+            for key in ('need_verify', 'verify_url', 'captchaIck'):
+                self.context.pop(key, None)
+            user_input.pop('verify_ticket', None)
+            user_input.pop('captcha', None)
         login_data = {}
         if verify_ticket := user_input.pop('verify_ticket', None):
             login_data['verify_ticket'] = verify_ticket
         if captcha := user_input.pop('captcha', None):
             login_data['captcha'] = captcha
+        if self.cloud.attrs.get('identity_send_captcha') and login_data.get('captcha'):
+            await self.hass.async_add_executor_job(self.cloud.send_verify_ticket, login_data['captcha'])
+            raise MiCloudNeedVerify('need_verify').with_url(self.cloud.attrs['verify_url'])
+        if self.context.get('need_verify') and not login_data and self.cloud.attrs.get('verify_url'):
+            raise MiCloudNeedVerify('need_verify').with_url(self.cloud.attrs['verify_url'])
         if login_data:
             await self.cloud.async_login(login_data=login_data)
         elif not await self.cloud.async_check_auth(notify=False):
@@ -178,22 +196,35 @@ class BaseFlowHandler:
                 errors['base'] = exc.message
                 self.context[exc.message] = True
                 self.context['verify_url'] = exc.url
-                self.placeholders.update({
-                    'url': exc.url,
-                    'tip': f'[打开验证网页 | Open the verification page]({exc.url})',
-                })
+                try:
+                    if not mic.attrs.get('identity_send_captcha'):
+                        await self.hass.async_add_executor_job(mic.send_verify_ticket)
+                    self.placeholders['tip'] = ''
+                    self.context.pop('captchaIck', None)
+                except MiCloudException as send_error:
+                    errors['base'] = 'cannot_send_verify'
+                    self.placeholders['tip'] = f'⚠️ {send_error}'
+            elif isinstance(exc, MiCloudVerificationError) and mic:
+                errors['base'] = 'verify_invalid'
+                self.placeholders['tip'] = ''
             elif isinstance(exc, MiCloudAccessDenied) and mic:
                 if url := mic.attrs.pop('captchaImg', None):
                     err = f'Captcha:\n![captcha](data:image/jpeg;base64,{url})'
                     self.placeholders['tip'] = f'⚠️ {err}'
                     self.context['captchaIck'] = mic.attrs.get('captchaIck')
-            elif isinstance(exc, requests.exceptions.ConnectionError):
+            elif isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
                 errors['base'] = 'cannot_reach'
             elif 'ZoneInfoNotFoundError' in err:
                 errors['base'] = 'tzinfo_error'
-            unm = mic.username if mic else user_input.get(CONF_USERNAME)
-            _LOGGER.error('Setup xiaomi cloud for user: %s failed.', unm, exc_info=True)
+            if mic and mic.attrs.get('identity_send_captcha') and mic.attrs.get('captchaImg'):
+                self.context['need_verify'] = True
+                self.context['captchaIck'] = mic.attrs.get('captchaIck')
+                self.placeholders['tip'] = f'![captcha](data:image/jpeg;base64,{mic.attrs["captchaImg"]})'
+                errors['base'] = 'need_identity_captcha'
+            _LOGGER.error('Setup xiaomi cloud failed.', exc_info=True)
         if not errors:
+            self.context.pop('need_verify', None)
+            self.context.pop('verify_url', None)
             self.devices = dvs
             persistent_notification.dismiss(self.hass, f'{DOMAIN}-login')
         return user_input
@@ -286,7 +317,6 @@ class ReauthState:
 
 
 class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=DOMAIN):
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
     filter_models = None
 
     @staticmethod
@@ -359,8 +389,6 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         )
 
     async def async_step_cloud(self, user_input=None):
-        # pylint: disable=invalid-name
-        self.CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
         errors = {}
         if user_input is None:
             user_input = {}
@@ -406,7 +434,7 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         home_ids = user_input.pop('home_ids', [])
         if user_input.pop('filtering', None) or home_ids:
             schema = await self.get_cloud_filter_schema(user_input, errors, schema, via_did=via_did, home_ids=home_ids)
-        elif user_input:
+        else:
             if not self.config_data:
                 self.config_data = {}
             self.config_data.update({
@@ -415,13 +443,11 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
                 'filter_models': self.filter_models,
                 CONF_CONFIG_VERSION: ENTRY_VERSION,
             })
-            _LOGGER.debug('Setup xiaomi cloud: %s', {**self.config_data, CONF_PASSWORD: '*', 'service_token': '*'})
+            _LOGGER.debug('Xiaomi cloud setup completed with %s devices', len(self.devices or []))
             return self.async_create_entry(
                 title=f"Xiaomi: {self.config_data.get('user_id')}",
                 data=self.config_data,
             )
-        else:
-            errors['base'] = 'unknown'
         return self.async_show_form(
             step_id='cloud_filter',
             data_schema=schema,
@@ -507,6 +533,8 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         except MiCloudNeedVerify:
             return await self.async_step_reauth_verify()
         except MiCloudAuthenticationError as err:
+            if self._reauth_captcha_challenge(candidate):
+                return await self.async_step_reauth_captcha()
             errors['base'] = 'invalid_auth'
             self.placeholders['tip'] = str(err)
             return self._show_reauth_form(
@@ -515,6 +543,8 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
                 errors=errors,
             )
         except Exception:
+            if self._reauth_captcha_challenge(candidate):
+                return await self.async_step_reauth_captcha()
             errors['base'] = 'unknown'
             return self._show_reauth_form(
                 'reauth_password',
@@ -540,7 +570,23 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         candidate = self._candidate
         schema = vol.Schema({vol.Required('verify_ticket'): str})
         verify_url = candidate.attrs.get('verify_url') if candidate else None
-        placeholders = {'verify_url': verify_url or ''}
+        placeholders = {}
+        if not candidate or not verify_url:
+            return self._show_reauth_form(
+                'reauth_password', vol.Schema({vol.Required(CONF_PASSWORD): str}),
+                errors={'base': 'invalid_auth'},
+            )
+        if not candidate.attrs.get('identity_ticket_sent'):
+            try:
+                await self.hass.async_add_executor_job(candidate.send_verify_ticket)
+            except MiCloudException as send_error:
+                if self._reauth_captcha_challenge(candidate):
+                    return await self.async_step_reauth_captcha()
+                self.placeholders['tip'] = str(send_error)
+                return self._show_reauth_form(
+                    'reauth_verify', schema, errors={'base': 'cannot_send_verify'}, placeholders=placeholders,
+                )
+            user_input = None
         if user_input is None:
             return self._show_reauth_form(
                 'reauth_verify',
@@ -559,7 +605,7 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         try:
             ok = await candidate.async_login_attempt({'verify_ticket': ticket})
         except MiCloudVerificationError:
-            errors['base'] = 'need_verify'
+            errors['base'] = 'verify_invalid'
             return self._show_reauth_form(
                 'reauth_verify',
                 schema,
@@ -595,6 +641,11 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
                     'ssecurity',
                     'async_session',
                     'identity_session',
+                    'identity_options',
+                    'identity_verify_flag',
+                    'identity_preferred_flag',
+                    'identity_ticket_sent',
+                    'identity_send_captcha',
                     'verify_url',
                     'login_data',
             ):
@@ -676,6 +727,17 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         captcha = (user_input.get('captcha') or '').strip()
         if not captcha:
             return self._show_reauth_captcha(candidate)
+        if candidate.attrs.get('identity_send_captcha'):
+            try:
+                await self.hass.async_add_executor_job(candidate.send_verify_ticket, captcha)
+            except MiCloudException:
+                if self._reauth_captcha_challenge(candidate):
+                    return self._show_reauth_captcha(candidate)
+                return self._show_reauth_form(
+                    'reauth_password', vol.Schema({vol.Required(CONF_PASSWORD): str}),
+                    errors={'base': 'cannot_connect'},
+                )
+            return await self.async_step_reauth_verify()
         try:
             ok = await candidate.async_login_attempt({'captcha': captcha})
         except requests.exceptions.ConnectionError:
@@ -772,12 +834,10 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
     def async_remove(self) -> None:
         candidate = getattr(self, '_candidate', None)
         if candidate is not None:
-            candidate.attrs.pop('login_data', None)
-            candidate.attrs.pop('verify_url', None)
-            candidate.attrs.pop('identity_session', None)
-            candidate.attrs.pop('captcha_url', None)
-            candidate.attrs.pop('captchaImg', None)
-            candidate.attrs.pop('captchaIck', None)
+            for key in ('login_data', 'verify_url', 'identity_session', 'identity_options',
+                        'identity_verify_flag', 'identity_preferred_flag', 'identity_ticket_sent',
+                        'identity_send_captcha', 'captcha_url', 'captchaImg', 'captchaIck'):
+                candidate.attrs.pop(key, None)
             candidate.password = None
             self._candidate = None
         super().async_remove()
@@ -789,6 +849,8 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         entry = await self.async_set_unique_id(f'{DOMAIN}-customizes')
         entry_data = copy.deepcopy(dict(entry.data) if entry else {})
         customizes = {}
+        saved_customizes = {}
+        builtin_customizes = {}
         errors = {}
         schema = {}
         user_input = user_input or {}
@@ -837,7 +899,36 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
             if reset:
                 entry_data[via].pop(customize_key, None)
             elif self.context.get('yaml_mode'):
-                yml = user_input.get('yaml_customizes') or {}
+                raw_yml = user_input.get('yaml_customizes')
+                if via == 'customizing_entity':
+                    ent = self.hass.data[DOMAIN].get('entities', {}).get(customize_key)
+                    builtin = get_builtin_customize_via_entity(ent)
+                else:
+                    builtin = get_builtin_customize_via_model(customize_key)
+                if raw_yml is not None and not isinstance(raw_yml, dict):
+                    errors['yaml_customizes'] = 'invalid_yaml'
+                    self.context['last_step'] = True
+                    self.context['customize_key'] = customize_key
+                    self.context['yaml_mode'] = True
+                    saved_customizes = copy.deepcopy(entry_data.get(via, {}).get(customize_key) or {})
+                    saved_customizes.pop('extend_miot_specs', None)
+                    yaml_default = filter_customize_overrides(saved_customizes, builtin)
+                    tip = customize_key
+                    if safe_builtin := sanitize_customize_for_yaml(builtin):
+                        label = '内置默认配置（仅供参考）' if in_china(self.hass) else 'Built-in defaults (read-only)'
+                        tip += f'\n\n{label}\n```yaml\n{yaml.dump(safe_builtin)}\n```'
+                    return self.async_show_form(
+                        step_id='customizing',
+                        data_schema=vol.Schema({
+                            vol.Optional('yaml_customizes', default=yaml_default): ObjectSelector(),
+                        }),
+                        errors=errors,
+                        description_placeholders={'tip': tip},
+                        last_step=True,
+                    )
+                yml = dict(raw_yml or {})
+                yml.pop('extend_miot_specs', None)
+                yml = filter_customize_overrides(yml, builtin)
                 if yml:
                     customize_data[customize_key] = yml
                 else:
@@ -862,9 +953,11 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
 
         elif via == 'customizing_entity':
             if entity := user_input.get('entity'):
-                customizes = entry_data.get(via, {}).get(entity) or {}
+                saved_customizes = copy.deepcopy(entry_data.get(via, {}).get(entity) or {})
+                customizes = copy.deepcopy(saved_customizes)
                 ent = self.hass.data[DOMAIN].get('entities', {}).get(entity)
-                model = ent.model or ''
+                model = ent.model or '' if ent else ''
+                builtin_customizes = get_builtin_customize_via_entity(ent)
                 for k, v in (get_customize_via_entity(ent) or {}).items():
                     customizes.setdefault(k, v)
                 state = self.hass.states.get(entity)
@@ -909,7 +1002,9 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
         elif via == 'customizing_device':
             model = user_input.get('model_specified') or user_input.get('model')
             if model:
-                customizes = entry_data.get(via, {}).get(model) or {}
+                saved_customizes = copy.deepcopy(entry_data.get(via, {}).get(model) or {})
+                customizes = copy.deepcopy(saved_customizes)
+                builtin_customizes = get_builtin_customize_via_model(model)
                 for k, v in (get_customize_via_model(model) or {}).items():
                     customizes.setdefault(k, v)
                 if '*' in model or ':' in model:
@@ -955,11 +1050,16 @@ class XiaomiMiotFlowHandler(config_entries.ConfigFlow, BaseFlowHandler, domain=D
                 tip += f'\n\n无可用的自定义选项。' if in_china(self.hass) else f'\n\nNo customizable options are available.'
 
             customizes.pop('extend_miot_specs', None)
+            saved_customizes.pop('extend_miot_specs', None)
             self.context['yaml_mode'] = user_input.get('yaml_mode')
             if self.context['yaml_mode']:
+                yaml_default = filter_customize_overrides(saved_customizes, builtin_customizes)
                 schema.update({
-                    vol.Optional('yaml_customizes', default=customizes): ObjectSelector(),
+                    vol.Optional('yaml_customizes', default=yaml_default): ObjectSelector(),
                 })
+                if safe_builtin := sanitize_customize_for_yaml(builtin_customizes):
+                    label = '内置默认配置（仅供参考）' if in_china(self.hass) else 'Built-in defaults (read-only)'
+                    tip += f'\n\n{label}\n```yaml\n{yaml.dump(safe_builtin)}\n```'
             else:
                 if 'bool2selects' in options:
                     options['bool2selects'] = cv.multi_select(dict(zip(bool2selects, bool2selects)))
@@ -1120,7 +1220,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
                 **user_input,
             }
             schema = await self.get_cloud_filter_schema(user_input, errors, schema, via_did=via_did, home_ids=home_ids)
-        elif user_input:
+        else:
             self.config_data.update({
                 **(self.cloud.to_config() or {}),
                 'filter_models': self.filter_models,
@@ -1135,10 +1235,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
                 self.config_data.pop('filter_model', None)
                 self.config_data.pop('model_list', None)
             self.hass.config_entries.async_update_entry(self.config_entry, data=self.config_data)
-            _LOGGER.debug('Setup xiaomi cloud: %s', {**self.config_data, CONF_PASSWORD: '*', 'service_token': '*'})
+            _LOGGER.debug('Xiaomi cloud options updated with %s devices', len(self.devices or []))
             return self.async_create_entry(title='', data={})
-        else:
-            errors['base'] = 'unknown'
         return self.async_show_form(
             step_id='cloud_filter',
             data_schema=schema,

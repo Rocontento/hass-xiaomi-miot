@@ -236,7 +236,7 @@ DEVICE_CUSTOMIZES = {
     },
     'careli.fryer.*': {
         'interval_seconds': 120,
-        'button_actions': 'air_fryer.start_cook,pause,cancel_cooking,resume_cook',
+        'button_actions': 'air_fryer.start_cook,pause,cancel_cooking,resume_cook,resume_cooking',
         'sensor_properties': 'status,fault,left_time,appoint_time_left',
         'switch_properties': 'auto_keep_warm,current_keep_warm,preheat,turn_pot_cfg,turn_pot_config',
         'select_properties': 'mode,food_quanty,preheat_switch,turn_pot,texture,target_cooking_measure',
@@ -1160,6 +1160,7 @@ DEVICE_CUSTOMIZES = {
         ],
     },
     'iot.switch.padw2p': {
+        'auto_cloud': True,
         'sensor_properties': 'temperature,electric_power,electric_current,voltage',
         'select_properties': 'default_power_on_state',
         'switch_properties': 'screen.on,self_check,leak_switch,voice_switch',
@@ -1444,6 +1445,20 @@ DEVICE_CUSTOMIZES = {
     'lxzn.switch.cbcsmj:voltage': {'value_ratio': 0.1},
     'lxzn.switch.cbcsmj:electric_current': {'value_ratio': 0.001},
 
+    'ykcn.switch.cbcsmj': {
+        'sensor_properties': 'electric_power,fault',
+        'select_properties': 'default_power_on_state',
+        'switch_properties': 'electric_alarm_set,overcurrent_set,overvoltage_set,undervoltage_set',
+        'number_properties': 'electric_alarm,overcurrent_alarm,overvoltage_alarm,undervoltage_alarm',
+        'sensor_attributes': 'power_cost_today,power_cost_month',
+        'stat_power_cost_key': '3.1',
+        'stat_power_cost_template': 'ykcn_switch_cbcsmj_power_cost',
+    },
+    'ykcn.switch.cbcsmj:voltage': {'value_ratio': 0.1},
+    'ykcn.switch.cbcsmj:electric_current': {'value_ratio': 0.001},
+    'ykcn.switch.cbcsmj:power_cost_today': ENERGY_KWH,
+    'ykcn.switch.cbcsmj:power_cost_month': ENERGY_KWH,
+
     'madv.cateye.mi3iot': {
         'binary_sensor_properties': 'madv_doorbell.motion_detection',
         'sensor_properties': 'battery_level',
@@ -1690,6 +1705,9 @@ DEVICE_CUSTOMIZES = {
         'number_properties': 'sleep_duration,music_preview,sleep_volume,sleep_startbri,scene_volume',
         'button_actions': 'brightness_up,brightness_down,cct_up,cct_down,stop_preview',
     },
+    'philips.light.candle2': {
+        'number_properties': 'delay_off',
+    },
     'philips.light.strip3': {
         'switch_properties': 'mitv_rhythm,acousto_optic_rhythm',
         'select_properties': 'rhythm_sensitivity,rhythm_animation',
@@ -1912,9 +1930,10 @@ DEVICE_CUSTOMIZES = {
         ],
     },
     'topwit.bhf_light.rz01': {
-        'sensor_attributes': 'ptc_bath_heater.temperature.error',
         'switch_properties': 'heating,blow,ventilation',
         'number_properties': 'ventilation_cnt_down',
+        'binary_sensor_properties': 'child_lock',
+        'miot_result_recode': ['4.5'],
     },
 
     'uvfive.steriliser.maine': CHUNK_1,
@@ -1979,6 +1998,9 @@ DEVICE_CUSTOMIZES = {
         ],
     },
 
+    'viomi.vacuum.v10': {
+        'miio_properties': 's_area,s_time',
+    },
     'viomi.vacuum.v18': {
         'sensor_properties': 'vacuum.status,fault,door_state,mop_state,hypa_life,hypa_hours,'
                              'main_brush_life,main_brush_hours,side_brush_life,side_brush_hours,'
@@ -2182,6 +2204,31 @@ DEVICE_CUSTOMIZES = {
         'switch_properties': 'anion,alarm',
         'select_properties': 'brightness',
         'exclude_miot_services': 'rfid',
+    },
+    'xiaomi.airp.mb5': {
+        'sensor_properties': 'fault,pm1,motor_rpm_feedback',
+        'switch_properties': 'screen.on',
+        'select_properties': 'air_purifier_favorite.fan_level,brightness',
+        'button_actions': 'reset_filter_life',
+        'exclude_miot_services': 'filter_debug,filter_tag,aqi',
+        'exclude_miot_properties': 'country_code,reboot_cause,favorite_square',
+        'configuration_entities': 'anion,uv,screen.on,brightness,alarm,physical_controls_locked,'
+                                  'air_purifier_favorite.fan_level,reset_filter_life',
+        'diagnostic_entities': 'fault,motor_rpm_feedback',
+        'chunk_coordinators': [
+            {'interval': 21, 'props': 'on,mode,fan_level,air_purifier_favorite.fan_level'},
+            {'interval': 61, 'props': 'fault,relative_humidity,temperature,air_quality,pm1,'
+                                    'pm2_5_density,pm10_density,motor_rpm_feedback'},
+            {'interval': 121, 'props': 'anion,uv,screen.on,brightness,alarm,physical_controls_locked'},
+            {'interval': 301, 'props': 'filter_*'},
+        ],
+    },
+    'xiaomi.airp.mb5:pm10_density': {
+        'unit_of_measurement': 'μg/m³',
+    },
+    'xiaomi.airp.mb5:motor_rpm_feedback': {
+        'unit_of_measurement': 'rpm',
+        'state_class': 'measurement',
     },
     'xiaomi.airp.va2b': {
         'switch_properties': 'on,anion',
@@ -2580,6 +2627,25 @@ DEVICE_CUSTOMIZES = {
         'select_properties': 'mode',
         'exclude_miot_properties': 'time_period_start,time_period_end,event_timezone'
     },
+    'xiaomi.plug.04': {
+        'miot_local': True,
+        'auto_cloud': True,
+        # Direct 11.1 differs between LAN and cloud; use daily statistics instead.
+        'exclude_miot_properties': 'power_consumption',
+        'sensor_properties': 'fault,delay_on_left_timer,delay_off_left_timer',
+        'binary_sensor_properties': 'power_consumption_accumulation_way',
+        'switch_properties': 'mode,period,charging_protection.on_off,delay_on,delay_off,'
+                             'quick_countdown.on_off,over_use_ele_alert.on_off,status',
+        'number_properties': 'start_time,end_time,protection_time,power_power,protect_start_time,'
+                             'protect_end_time,duration,delay_on_timer,delay_off_timer,power,'
+                             'over_ele_day,over_ele_month',
+        'select_properties': 'default_power_on_state',
+        'sensor_attributes': 'power_cost_today,power_cost_month',
+        'stat_power_cost_key': '11.1',
+    },
+    'xiaomi.plug.04:power_cost_today': {'value_ratio': 1, **ENERGY_KWH},
+    'xiaomi.plug.04:power_cost_month': {'value_ratio': 1, **ENERGY_KWH},
+    'xiaomi.plug.04:over_ele_month': {'unit_of_measurement': 'kWh'},
     'xiaomi.plug.mcn003': {
         'button_actions': 'toggle',
         'sensor_properties': 'fault,electric_power',
@@ -2726,6 +2792,81 @@ DEVICE_CUSTOMIZES = {
                           'start_sweep_before_mopping,stop_working,empty_base_station_water_tank,empty_host_water_tank,'
                           'identify,reset_*_life',
     },
+    'xiaomi.vacuum.ov42gl': {
+        # H50 Pro. Spec has 150 properties / 88 actions across 19 services, but only
+        # a curated subset becomes entities by default; excludes/customizes below
+        # were derived from the full exported spec, not guessed.
+        'interval_seconds': 120,
+        'exclude_miot_services': 'vacuum_map,custom,voice_management,ai_small_pictures,self_check',
+        # `room_information`/`restricted_sweep_areas`/`restricted_walls`/`order_clean`/
+        # `enable_time_period` stay excluded on purpose: room, zone, schedule and DND
+        # data are all read directly (and their editing entities built dynamically) by
+        # MiotOv42glVacuumEntity in vacuum.py instead of the generic property-to-entity
+        # pipeline - see the README's room/zone/schedule section.
+        'exclude_miot_properties': 'vacuum_frameware_version,common_params,button_type,current_cleaning_config,'
+                                   'user_define_sweep_cfg,user_define_sweep_id,vacuum_route,action_result,'
+                                   'plugin_info_remind,notice,sweep_ai_object,sweep_furniture,carpet_object,'
+                                   'water_check_list,furniture_for_automation,sill,zone_ids,restricted_sweep_areas,'
+                                   'restricted_walls,vacuum_room_ids,room_information,order_clean,'
+                                   'enable_time_period,map_complete_dialog,fault_ids',
+        # `fault` is deliberately NOT listed here even though it's a plain readable property -
+        # MiotFaultLabelConv (append_converters below) already registers a `sensor.fault`
+        # converter with the same attr/domain, and the generic entity-creation pass below skips
+        # anything a converter already claims (see Device.add_converter's dedup-by-full_name).
+        'sensor_properties': 'status,cleaning_area,cleaning_time,statistical_clean_area,'
+                             'statistical_cleaning_times,statistical_cleaning_duration,cleaning_progress,'
+                             'last_clean_time,drying_progress,dry_left_time,water_check_status,sweep_mop_status,'
+                             'sewage_tank_status,water_tank_status,base_station_water_tank_status,'
+                             'host_water_tank_status,brush_life_level,filter_life_level,dust_bag_life_level,'
+                             'mop_life_level',
+        'binary_sensor_properties': 'mop_status,current_no_disturb,sleep_status,location_status,'
+                                    'auto_water_change_installed',
+        'switch_properties': 'no_disturb,alarm,physical_control_locked',
+        'number_properties': 'frequency_mop_wash_by_time',
+        # DND (`enable_time_period`)/schedule (`order_clean`) are deliberately NOT
+        # wired here as converters - vacuum.py's MiotOv42glVacuumEntity builds their
+        # time/switch/select sub-entities directly (see its DND/schedule sections),
+        # with correct read-modify-write via in-memory state. A converter-based
+        # duplicate of the same entities used to exist here; it was removed both for
+        # the duplication and because its read-modify-write cache never actually
+        # round-tripped through `device.props`, clobbering sibling fields on write.
+        'append_converters': [
+            {
+                'services': ['vacuum'],
+                'converters': [
+                    # Human-readable fault label - the spec gives `fault` no value-list of
+                    # its own, unlike `status` (see MiotFaultLabelConv's own docstring).
+                    {'props': ['fault'], 'attr': 'fault', 'domain': 'sensor', 'class': MiotFaultLabelConv},
+                    # Base station activity (drying/dust-emptying/mop-washing + progress) -
+                    # decoded from a JSON property the generic pipeline would otherwise just
+                    # show as a raw, undecoded string.
+                    {'props': ['base_station_working_status'], 'attr': 'base_station_activity', 'domain': 'sensor', 'class': MiotBaseStationModeConv},
+                ],
+            },
+        ],
+        'button_actions': 'start_sweep,stop_sweeping,stop_and_gocharge,start_only_sweep,start_mop,start_sweep_mop,'
+                          'pause_sweeping,continue_sweep,start_custom_sweep,start_build_map,start_dust_arrest,'
+                          'start_mop_wash,start_dry,start_eject,start_call_clean,try_listen,enter_remote,exit_remote,'
+                          'stop_mop_wash,stop_dry,continue_build_map,stop_build_map_and_gocharge,pause_build_map,'
+                          'back_mop_wash,start_cut_hair,stop_cut_hair,start_water_self_check,'
+                          'cancel_water_self_check,start_base_station_cleaning,start_sweep_before_mopping,'
+                          'stop_working,empty_base_station_water_tank,empty_host_water_tank,spot_cleaning,'
+                          'start_self_cleaning_of_the_station,stop_self_cleaning_of_the_station,start_charge,'
+                          'identify,reset_mop_life,reset_brush_life,reset_filter_life,'
+                          'reset_detergent_management_level,reset_dust_bag_life,imu_calibration',
+        'chunk_coordinators': [
+            {'interval': 11, 'props': 'status,charging_state,base_station_working_status', 'notify': True},
+            {'interval': 16, 'props': 'sweep_mop_type,sweep_type,mode,clean_times,mop_water_output_level'},
+            {'interval': 31, 'props': 'battery_level,cleaning_area,cleaning_time,cleaning_progress'},
+            {'interval': 61, 'props': 'mop_status,fault,no_disturb,current_no_disturb'},
+            {'interval': 130, 'props': 'auto_*,*_detection,carpet_*,water_*'},
+            {'interval': 300, 'props': 'brush_l*,filter_l*,dust_bag_l*'},
+            {'interval': 999, 'props': 'statistical_*,last_clean_time'},
+        ],
+    },
+    'xiaomi.vacuum.ov42gl:last_clean_time': {
+        'device_class': 'timestamp',
+    },
     'xiaomi.vacuum.ov81gl': {
         'interval_seconds': 121,
         'exclude_miot_services': 'custom,ai_small_pictures,voice_management',
@@ -2807,6 +2948,10 @@ DEVICE_CUSTOMIZES = {
         'switch_properties': 'icing,child_lock,drink_remind,switch_button,buzzer_enable',
         'select_properties': 'mode,rinse_status',
         'number_properties': 'target_temperature',
+    },
+    # https://github.com/al-one/hass-xiaomi-miot/issues/3058
+    'xiaoxun.watch.sw773': {
+        'coord_type': "{{ 'bd09' if data.get('locationinfo.maptype')|int(1) == 0 else 'gcj02' }}",
     },
     'xjx.toilet.relax': {
         'button_actions': 'flush_on',
@@ -3043,6 +3188,9 @@ DEVICE_CUSTOMIZES = {
             {'interval': 301, 'props': 'filter_*'},
         ],
     },
+    'zhimi.airp.vb4': {
+        'select_properties': 'brightness,temperature_display_unit',
+    },
     'zhimi.airp.vb4:pm10_density': {
         'unit_of_measurement': 'µg/m³',
     },
@@ -3125,9 +3273,28 @@ DEVICE_CUSTOMIZES = {
         'number_properties': 'countdown_time',
         'brightness_for_on': 0,
         'brightness_for_off': 2,
+        'swing_property': 'heater.mode',
     },
     'zhimi.humidifier.ca4:water_level': {
         'value_ratio': 100 / 120,
+    },
+    'zhimi.humidifier.ca6': {
+        # model blocks replace inherited lists, so the wildcard values are repeated here
+        'sensor_properties': 'water_level,actual_speed,self_clean_percent',
+        'switch_properties': 'alarm,other.clean,humidifier.dry,humidifier.automatic_air_drying',
+        'without_mode_off': True,
+        'chunk_coordinators': [
+            {'interval': 20, 'props': 'humidifier.on,mode,target_humidity,fan_level'},
+            {'interval': 25, 'props': 'relative_humidity,temperature'},
+            {'interval': 300, 'props': 'filter_life_level,filter_left_time,filter_used_time'},
+            # reported as 0 over LAN, the cloud has the real countdown
+            {'interval': 30, 'props': 'self_clean_percent', 'cloud': True},
+        ],
+    },
+    'zhimi.humidifier.ca6:self_clean_percent': {
+        'device_class': 'duration',
+        'unit_of_measurement': 'min',
+        'state_class': 'measurement',
     },
     'zhimi.humidifier.cb1:water_level': {
         'state_class': 'measurement',
@@ -3138,6 +3305,19 @@ DEVICE_CUSTOMIZES = {
         'switch_properties': 'alarm,other.clean,humidifier.dry',
         'select_properties': 'screen.brightness',
         'number_properties': 'speed_level',
+    },
+    'zhimi.toilet.va1': {
+        'binary_sensor_properties': 'toilet.seating_state,seat.seat_ring,seat.closestool_cover',
+        'sensor_properties': 'toilet.mode,toilet.current_inwater_temp,seat.current_seat_temp,'
+                             'filter.filter_life_level,toilet.user_work_statue',
+        'switch_properties': 'toilet.on,toilet.deodorization,alarm.alarm,seat.heating,'
+                             'seat.seat_heat_save,night_light.night_save',
+        'select_properties': 'toilet.washing_strength,toilet.nozzle_position,seat.heat_level,'
+                             'toilet.water_temperature,toilet.wind_temperature',
+        'number_properties': 'night_light.night_save_start_time,night_light.night_save_end_time,'
+                             'seat.seat_heat_save_start_time,seat.seat_heat_save_end_time',
+        'button_actions': 'stop_working,stoving,hip_washing,women_washing,'
+                          'user_one_process,user_two_process,user_three_process,user_four_process',
     },
     'zhimi.toilet.pa5': {
         'button_actions': 'flushing,open_cover_circle,close_cover_circle,stoving,hip_washing,women_washing,'

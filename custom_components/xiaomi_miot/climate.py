@@ -26,6 +26,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from . import (
     DOMAIN,
@@ -37,6 +38,7 @@ from . import (
     async_setup_config_entry,
     bind_services_to_entries,
 )
+from .core.converters import MiotPropConv
 from .core.miot_spec import (
     MiotSpec,
     MiotService,
@@ -48,6 +50,7 @@ DATA_KEY = f'{ENTITY_DOMAIN}.{DOMAIN}'
 
 DEFAULT_MIN_TEMP = 16.0
 DEFAULT_MAX_TEMP = 31.0
+HAS_NATIVE_TEMPERATURE = hasattr(BaseEntity, 'native_temperature_unit')
 
 SERVICE_TO_METHOD = {}
 
@@ -95,9 +98,21 @@ class BaseClimateEntity(BaseEntity):
     _attr_swing_horizontal_modes = None
     _attr_max_temp = None
     _attr_min_temp = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+
+    def _set_temperature_attr(self, attr, value):
+        """Set the temperature attr used by the running HA version."""
+        if HAS_NATIVE_TEMPERATURE:
+            attr = f'native_{attr}'
+        setattr(self, f'_attr_{attr}', value)
+
+    def _get_temperature_attr(self, attr):
+        """Get the temperature attr used by the running HA version."""
+        if HAS_NATIVE_TEMPERATURE:
+            attr = f'native_{attr}'
+        return getattr(self, f'_attr_{attr}', None)
 
     def on_init(self):
+        self._set_temperature_attr('temperature_unit', UnitOfTemperature.CELSIUS)
         self._attr_hvac_modes = []
         self._hvac_modes = {
             HVACMode.OFF:  {'list': ['Off', 'Idle', 'None'], 'action': HVACAction.OFF},
@@ -141,7 +156,9 @@ class BaseClimateEntity(BaseEntity):
                     UnitOfTemperature.KELVIN,
                     UnitOfTemperature.FAHRENHEIT,
                 ]:
-                    ext[ATTR_CURRENT_TEMPERATURE] = self.hass.config.units.temperature(num, unit)
+                    ext[ATTR_CURRENT_TEMPERATURE] = TemperatureConverter.convert(
+                        num, unit, self._get_temperature_attr('temperature_unit') or UnitOfTemperature.CELSIUS,
+                    )
                 elif cls == SensorDeviceClass.HUMIDITY.value:
                     ext[ATTR_CURRENT_HUMIDITY] = num
         if ext:
@@ -154,6 +171,7 @@ class ClimateEntity(XEntity, BaseClimateEntity):
     _conv_mode = None
     _conv_speed = None
     _conv_swing = None
+    _swing_values = None  # (on, off) raw values of a swing property with a value list
     _conv_swing_h = None
     _conv_target_temp = None
     _conv_current_temp = None
@@ -166,6 +184,7 @@ class ClimateEntity(XEntity, BaseClimateEntity):
         self._power_hvac_mode = None
 
         self._prop_temperature_name = self.custom_config('current_temp_property') or 'indoor_temperature'
+        swing_prop = self.init_swing_property()
 
         hvac_modes = set()
         for attr in self.conv.attrs:
@@ -173,6 +192,8 @@ class ClimateEntity(XEntity, BaseClimateEntity):
             prop = getattr(conv, 'prop', None) if conv else None
             if not isinstance(prop, MiotProperty):
                 continue
+            elif swing_prop and prop is swing_prop:
+                continue  # already set up by init_swing_property
             elif prop.in_list(['on']):
                 self._conv_power = conv
                 self._attr_supported_features |= ClimateEntityFeature.TURN_ON
@@ -194,10 +215,19 @@ class ClimateEntity(XEntity, BaseClimateEntity):
                 if self._attr_preset_modes:
                     self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
             elif prop.in_list(['fan_level', 'speed_level', 'heat_level']):
+                if prop.value_range and self._conv_speed:
+                    # Some specs expose a discrete fan_level and a stepless
+                    # fan_level (value-range) with the same friendly_name, so both
+                    # reach the climate entity; the stepless one would override the
+                    # discrete one and turn fan_modes into 101 levels with no auto.
+                    # Prefer the already-matched discrete fan_level.
+                    continue
                 self._conv_speed = conv
                 self._attr_fan_modes = prop.list_descriptions(lower=True)
                 self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
             elif prop.in_list(['vertical_swing']):
+                if swing_prop:
+                    continue  # the configured swing_property takes precedence
                 self._conv_swing = conv
                 self._attr_swing_modes = [SWING_ON, SWING_OFF]
                 self._attr_supported_features |= ClimateEntityFeature.SWING_MODE
@@ -211,7 +241,7 @@ class ClimateEntity(XEntity, BaseClimateEntity):
                 self._attr_min_temp = prop.range_min()
                 self._attr_max_temp = prop.range_max()
                 self._attr_target_temperature_step = prop.range_step()
-                self._attr_temperature_unit = self.prop_temperature_unit(prop)
+                self._set_temperature_attr('temperature_unit', self.prop_temperature_unit(prop))
                 self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
             elif prop.in_list([self._prop_temperature_name, 'temperature']):
                 if prop.in_list([self._prop_temperature_name]):
@@ -220,7 +250,7 @@ class ClimateEntity(XEntity, BaseClimateEntity):
                     self._conv_current_temp = conv
                 else:
                     continue
-                self._attr_temperature_unit = self.prop_temperature_unit(prop)
+                self._set_temperature_attr('temperature_unit', self.prop_temperature_unit(prop))
             elif prop.in_list(['relative_humidity', 'humidity']):
                 self._conv_current_humidity = conv
             elif prop.in_list(['target_humidity']):
@@ -281,7 +311,11 @@ class ClimateEntity(XEntity, BaseClimateEntity):
                 self._attr_fan_mode = str(val).lower()
         if self._conv_swing:
             val = self._conv_swing.value_from_dict(data)
-            if val is not None:
+            if isinstance(val, str) and self._swing_values:
+                val = self._conv_swing.prop.list_value(val)
+            if val is not None and self._swing_values:
+                self._attr_swing_mode = SWING_ON if val == self._swing_values[0] else SWING_OFF
+            elif val is not None:
                 self._attr_swing_mode = SWING_ON if val else SWING_OFF
         if self._conv_swing_h:
             val = self._conv_swing_h.value_from_dict(data)
@@ -292,11 +326,11 @@ class ClimateEntity(XEntity, BaseClimateEntity):
         if self._conv_target_temp:
             val = self._conv_target_temp.value_from_dict(data)
             if val is not None:
-                self._attr_target_temperature = val
+                self._set_temperature_attr('target_temperature', val)
         if self._conv_current_temp:
             val = self._conv_current_temp.value_from_dict(data)
             if val is not None:
-                self._attr_current_temperature = val
+                self._set_temperature_attr('current_temperature', val)
 
         if self._conv_target_humidity:
             val = self._conv_target_humidity.value_from_dict(data)
@@ -310,7 +344,7 @@ class ClimateEntity(XEntity, BaseClimateEntity):
     def update_attrs(self, attrs):
         temp = attrs.get(ATTR_CURRENT_TEMPERATURE)
         if temp is not None:
-            self._attr_current_temperature = temp
+            self._set_temperature_attr('current_temperature', temp)
         humi = attrs.get(ATTR_CURRENT_HUMIDITY)
         if humi is not None:
             self._attr_current_humidity = humi
@@ -357,8 +391,8 @@ class ClimateEntity(XEntity, BaseClimateEntity):
                 self.log.warning('Unsupported hvac mode: %s', hvac)
             elif (desc := mode.get('description')) is not None:
                 dat[self._conv_mode.full_name] = desc
-                if self._conv_target_temp and self._attr_target_temperature and hvac in [HVACMode.HEAT, HVACMode.COOL]:
-                    dat[self._conv_target_temp.full_name] = self._attr_target_temperature
+                if self._conv_target_temp and self._get_temperature_attr('target_temperature') and hvac in [HVACMode.HEAT, HVACMode.COOL]:
+                    dat[self._conv_target_temp.full_name] = self._get_temperature_attr('target_temperature')
 
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp and self._conv_target_temp:
@@ -393,7 +427,47 @@ class ClimateEntity(XEntity, BaseClimateEntity):
     async def async_set_swing_mode(self, swing_mode: str):
         if not self._conv_swing:
             return
-        await self.device.async_write({self._conv_swing.full_name: swing_mode == SWING_ON})
+        val = swing_mode == SWING_ON
+        if self._swing_values:
+            val = self._swing_values[0 if val else 1]
+            if self._conv_swing.desc:
+                val = self._conv_swing.prop.list_description(val)
+        await self.device.async_write({self._conv_swing.full_name: val})
+
+    def init_swing_property(self):
+        """Use the `swing_property` customize option as the swing mode, from any service."""
+        name = self.custom_config('swing_property')
+        if not name:
+            return None
+        prop = self.device.spec.get_property(name) if self.device.spec else None
+        if not prop:
+            self.log.warning('Swing property %s not found in the spec', name)
+            return None
+        conv = self.device.find_converter(prop.full_name)
+        if not isinstance(getattr(conv, 'prop', None), MiotProperty):
+            conv = MiotPropConv(prop.full_name, prop=prop)
+            self.device.add_converter(conv, True)
+        self.listen_attrs.add(conv.attr)
+        self._conv_swing = conv
+        self._swing_values = self.swing_values(prop)
+        self._attr_swing_modes = [SWING_ON, SWING_OFF]
+        self._attr_supported_features |= ClimateEntityFeature.SWING_MODE
+        return prop
+
+    @staticmethod
+    def swing_values(prop: MiotProperty):
+        """(on, off) values of an enum used as swing, e.g. 0 'Fan not swing' / 1 'Fan swing'."""
+        items = [(v.get('value'), str(v.get('description') or '').lower()) for v in prop.value_list or []]
+        if len(items) < 2:
+            return None
+        off = prop.list_first('Off', 'off', 'Close', 'close')
+        if off is None:
+            off_words = {'off', 'not', 'no', 'close', 'stop'}
+            off = next((v for v, des in items if off_words & set(des.split())), items[0][0])
+        on = prop.list_first('On', 'on', 'Swing', 'swing')
+        if on is None or on == off:
+            on = next(v for v, _ in items if v != off)
+        return on, off
 
     async def async_set_swing_horizontal_mode(self, swing_horizontal_mode: str):
         if not self._conv_swing_h:
@@ -405,6 +479,7 @@ XEntity.CLS[ENTITY_DOMAIN] = ClimateEntity
 
 
 class MiirClimateEntity(MiotEntity, BaseClimateEntity, RestoreEntity):
+    _entity_domain = ENTITY_DOMAIN
     def __init__(self, config: dict, miot_service: MiotService):
         super().__init__(miot_service, config=config, logger=_LOGGER)
         self._available = True
@@ -440,21 +515,21 @@ class MiirClimateEntity(MiotEntity, BaseClimateEntity, RestoreEntity):
                 elif mk == HVACMode.OFF:
                     self._attr_hvac_modes.append(mk)
 
-        self._attr_current_temperature = None
-        self._attr_temperature_unit = UnitOfTemperature.CELSIUS
+        self._set_temperature_attr('current_temperature', None)
+        self._set_temperature_attr('temperature_unit', UnitOfTemperature.CELSIUS)
         self._attr_max_temp = DEFAULT_MAX_TEMP
         self._attr_min_temp = DEFAULT_MIN_TEMP
         self._attr_target_temperature_step = 1
         self._prop_temperature = miot_service.get_property('ir_temperature')
         if self._prop_temperature:
             self._supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
-            self._attr_temperature_unit = self._prop_temperature.unit_of_measurement
+            self._set_temperature_attr('temperature_unit', self._prop_temperature.unit_of_measurement)
             self._attr_target_temperature_step = self._prop_temperature.range_step() or 1
             self._attr_max_temp = self._prop_temperature.range_max() or DEFAULT_MAX_TEMP
             self._attr_min_temp = self._prop_temperature.range_min() or DEFAULT_MIN_TEMP
-        self._attr_target_temperature_high = self._attr_max_temp
-        self._attr_target_temperature_low = self._attr_min_temp
-        self._attr_target_temperature = int((self._attr_max_temp - self._attr_min_temp) / 1.2) + self._attr_min_temp
+        self._set_temperature_attr('target_temperature_high', self._attr_max_temp)
+        self._set_temperature_attr('target_temperature_low', self._attr_min_temp)
+        self._set_temperature_attr('target_temperature', int((self._attr_max_temp - self._attr_min_temp) / 1.2) + self._attr_min_temp)
 
         self._fan_modes = {}
         self._attr_fan_modes = []
@@ -481,7 +556,7 @@ class MiirClimateEntity(MiotEntity, BaseClimateEntity, RestoreEntity):
     async def async_update(self):
         self.update_bind_sensor()
         if ATTR_CURRENT_TEMPERATURE in self._state_attrs:
-            self._attr_current_temperature = self._state_attrs.get(ATTR_CURRENT_TEMPERATURE)
+            self._set_temperature_attr('current_temperature', self._state_attrs.get(ATTR_CURRENT_TEMPERATURE))
 
     @property
     def is_on(self):
@@ -541,7 +616,7 @@ class MiirClimateEntity(MiotEntity, BaseClimateEntity, RestoreEntity):
         if ATTR_TEMPERATURE in kwargs:
             val = kwargs.get(ATTR_TEMPERATURE)
             if ret := await self.async_set_property(self._prop_temperature, val):
-                self._attr_target_temperature = val
+                self._set_temperature_attr('target_temperature', val)
         return ret
 
     async def async_set_fan_mode(self, fan_mode):

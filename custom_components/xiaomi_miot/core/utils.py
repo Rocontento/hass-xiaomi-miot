@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import locale
 import aiohttp
 import asyncio
@@ -8,6 +9,7 @@ import tzlocal
 import logging
 import fnmatch
 import voluptuous as vol
+from datetime import datetime, timedelta
 from typing import Type, Tuple, Optional, Callable, Set
 from functools import wraps
 from homeassistant.core import HomeAssistant, split_entity_id  # noqa
@@ -17,8 +19,90 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.helpers.config_validation as cv
 
-from .const import DOMAIN, DEVICE_CUSTOMIZES, DATA_CUSTOMIZE
+from .const import DOMAIN, BUILTIN_DEVICE_CUSTOMIZES, DEVICE_CUSTOMIZES, DATA_CUSTOMIZE
 from .translation_languages import TRANSLATION_LANGUAGES
+
+POWER_COST_PATTERN = re.compile(
+    r'(?:^|\.)(power_cost_(today|month)(?:_\d+)?)$'
+)
+
+
+def parse_power_cost_records(records: list) -> list:
+    """Decode statistics, keeping invalid dates and removing exact duplicates."""
+    parsed = []
+    seen = set()
+    for record in records:
+        if not isinstance(record, dict):
+            parsed.append({})
+            continue
+        try:
+            value = json.loads(record.get('value', '[]'))
+        except (TypeError, ValueError):
+            value = []
+        value = value if isinstance(value, list) else []
+        timestamp = record.get('time')
+        number = value[0] if value else None
+        if (type(timestamp) is int and timestamp > 0
+                and isinstance(number, (int, float))
+                and normalize_power_cost_value(number) is not None):
+            identity = (timestamp, number)
+            if identity in seen:
+                continue
+            seen.add(identity)
+        parsed.append({**record, 'value': value})
+    return parsed
+
+
+def power_cost_record_dates(records: list, now: datetime) -> tuple[set, set]:
+    """Find observed local dates and ambiguous days, without inventing records."""
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    dates = set()
+    conflicts = set()
+    for record in records:
+        try:
+            timestamp = int(record.get('time', 0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not start.timestamp() <= timestamp < end.timestamp():
+            continue
+        values = record.get('value', [])
+        number = values[0] if values else None
+        if (not isinstance(number, (int, float))
+                or normalize_power_cost_value(number) is None):
+            continue
+        day = datetime.fromtimestamp(timestamp, now.tzinfo).date()
+        if day in dates:
+            conflicts.add(day)
+        dates.add(day)
+    return dates, conflicts
+
+
+def power_cost_period(attribute: str, timestamp: datetime) -> str | None:
+    """Return the local reset period for a power cost attribute."""
+    if match := POWER_COST_PATTERN.search(attribute):
+        return timestamp.strftime(
+            '%Y-%m-%d' if match.group(2) == 'today' else '%Y-%m'
+        )
+    return None
+
+
+def normalize_power_cost_value(value) -> float | None:
+    """Return a finite non-negative power cost value."""
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def power_cost_decreased(value: float, previous: float) -> bool:
+    """Ignore arithmetic roundoff, not measurement-sized decreases."""
+    return value < previous and previous - value > 8 * max(
+        math.ulp(value), math.ulp(previous),
+    )
 
 
 def get_value(obj, key, def_value=None, sep='.'):
@@ -44,15 +128,26 @@ def slugify_object_id(value):
     return obj or 'miot'
 
 
-def get_customize_via_model(model, key=None, default=None):
+_UNSERIALIZABLE = object()
+
+
+def _get_customize_via_model(source, model, key=None, default=None):
     cfg = {}
     for m in wildcard_models(model):
-        cus = DEVICE_CUSTOMIZES.get(m) or {}
+        cus = source.get(m) or {}
         if key is not None and key not in cus:
             continue
         if cus:
             cfg = {**cus, **cfg}
     return cfg if key is None else cfg.get(key, default)
+
+
+def get_customize_via_model(model, key=None, default=None):
+    return _get_customize_via_model(DEVICE_CUSTOMIZES, model, key, default)
+
+
+def get_builtin_customize_via_model(model, key=None, default=None):
+    return _get_customize_via_model(BUILTIN_DEVICE_CUSTOMIZES, model, key, default)
 
 
 def get_customize_via_entity(entity, key=None, default=None):
@@ -77,6 +172,91 @@ def get_customize_via_entity(entity, key=None, default=None):
         cus = get_customize_via_model(mod)
         cfg = {**cus, **cfg}
     return cfg if key is None else cfg.get(key, default)
+
+
+def get_builtin_customize_via_entity(entity, key=None, default=None):
+    if key is None:
+        default = {}
+    if not isinstance(entity, Entity):
+        return default
+    cfg = {}
+    mls = []
+    if model := getattr(entity, 'model', None):
+        if hasattr(entity, 'customize_keys'):
+            mls.extend(entity.customize_keys)
+        mls.append(model)
+    for mod in mls:
+        cus = get_builtin_customize_via_model(mod)
+        cfg = {**cus, **cfg}
+    return cfg if key is None else cfg.get(key, default)
+
+
+def is_same_customize_value(left, right) -> bool:
+    """Compare customize values without conflating bool and int/float."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(is_same_customize_value(left[k], right[k]) for k in left)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        if len(left) != len(right):
+            return False
+        return all(is_same_customize_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def filter_customize_overrides(customizes: dict | None, builtin: dict | None) -> dict:
+    """Return only entries missing from builtin or differing in value."""
+    if not isinstance(customizes, dict):
+        return {}
+    base = builtin if isinstance(builtin, dict) else {}
+    return {
+        k: v
+        for k, v in customizes.items()
+        if k not in base or not is_same_customize_value(v, base[k])
+    }
+
+
+def _sanitize_yaml_value(value):
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else _UNSERIALIZABLE
+    if type(value) is dict:
+        result = {}
+        for k, v in value.items():
+            if type(k) not in (bool, int, float, str):
+                return _UNSERIALIZABLE
+            sanitized = _sanitize_yaml_value(v)
+            if sanitized is _UNSERIALIZABLE:
+                return _UNSERIALIZABLE
+            result[k] = sanitized
+        return result
+    if type(value) in (list, tuple):
+        result = []
+        for item in value:
+            sanitized = _sanitize_yaml_value(item)
+            if sanitized is _UNSERIALIZABLE:
+                return _UNSERIALIZABLE
+            result.append(sanitized)
+        return result
+    return _UNSERIALIZABLE
+
+
+def sanitize_customize_for_yaml(customizes: dict | None) -> dict:
+    """Drop extend_miot_specs and entries that cannot be safely dumped as YAML."""
+    if not isinstance(customizes, dict):
+        return {}
+    result = {}
+    for k, v in customizes.items():
+        if k == 'extend_miot_specs' or type(k) is not str:
+            continue
+        sanitized = _sanitize_yaml_value(v)
+        if sanitized is _UNSERIALIZABLE:
+            continue
+        result[k] = sanitized
+    return result
 
 
 class CustomConfigHelper:
