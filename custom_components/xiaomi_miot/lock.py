@@ -1,4 +1,5 @@
 """Support lock entity for Xiaomi Miot."""
+import asyncio
 import logging
 import time
 
@@ -48,6 +49,10 @@ REJECTION_VALUES = ['fail', 'failed', 'failure']
 # order, and the output properties carrying the secret they answer with.
 DEFAULT_SECRET_ACTIONS = ['get_lockmsg', 'get_lock_msg', 'get_secret']
 SECRET_PROPERTIES = ['secret', 'token', 'key']
+# Seconds the first transport gets to answer with the secret before the other one
+# is asked as well. A cloud that reaches the lock answers well within this, and one
+# that does not takes about 6s to say so.
+SECRET_HEAD_START = 2
 
 # Seconds a momentary lock shows itself unlocked before going back to locked.
 DEFAULT_MOMENTARY_SECONDS = 5
@@ -239,7 +244,11 @@ class LockEntity(XEntity, BaseEntity):
         self._async_write_ha_state()
 
         if success:
-            await self.device.update_main_status()
+            # The door is open already, and the read can hang on a slow cloud. Nobody
+            # waits for it, or the next tap would still find this command running.
+            self.device.hass.async_create_background_task(
+                self.device.update_main_status(), f'{self.entity_id} status after {key}',
+            )
         return success
 
     def report_command(self, key, transport, started, success):
@@ -326,7 +335,8 @@ class LockEntity(XEntity, BaseEntity):
         It changes nothing on the lock, so asking twice is harmless, and the cloud
         reports a lock it cannot reach as the lock's own error (-704083036, an
         operation timeout, then -704002000 for a while after), which would
-        otherwise leave the LAN untried while the door stays shut.
+        otherwise leave the LAN untried while the door stays shut. For the same
+        reason a slow answer is not waited out, see `async_call_secret`.
         """
         if self._transport is not None:
             return await self.async_call_action(action, params, **self.transport_kwargs())
@@ -335,6 +345,10 @@ class LockEntity(XEntity, BaseEntity):
             # Each try waits up to 3s for an answer. With the cloud still to fall
             # back on, a LAN that is not answering is better given up on early.
             kwargs['tries'] = tries
+        if action == self._act_secret and (other := self.overlap_transport()):
+            result = await self.async_call_secret(params, kwargs, other)
+            self._transport = result.updater if result else None
+            return result
         result = await self.async_call_action(action, params, **kwargs)
         failed = self.transport_failed(result) or (
             action == self._act_secret and not (result and result.is_success)
@@ -350,6 +364,43 @@ class LockEntity(XEntity, BaseEntity):
         else:
             self._transport = result.updater if result else None
         return result
+
+    async def async_call_secret(self, params, kwargs, other):
+        """Read the secret, asking the `other` transport too if the first is slow.
+
+        Only the secret read may be on both transports at once: it changes nothing
+        on the lock. The command is then sent once, over the one that answered. The
+        head start keeps the lock's wifi radio asleep whenever the cloud is quick.
+        """
+        first = asyncio.ensure_future(self.async_call_action(self._act_secret, params, **kwargs))
+        calls = [first]
+        try:
+            await asyncio.wait(calls, timeout=SECRET_HEAD_START)
+            if first.done() and (result := first.result()) and result.is_success:
+                return result
+            self.log.info(
+                '%s: No secret over the first transport yet, asking over the %s',
+                self.entity_id, other,
+            )
+            calls.append(asyncio.ensure_future(
+                self.async_call_action(self._act_secret, params, **self.transport_kwargs(other))
+            ))
+            for call in asyncio.as_completed(calls):
+                result = await call
+                if result and result.is_success:
+                    break
+            return result
+        finally:
+            for call in calls:
+                call.cancel()
+
+    def overlap_transport(self):
+        """The transport to ask as well, when it is known which one goes first."""
+        if self._preferred == 'local':
+            return 'cloud' if self.device.cloud else None
+        if self.custom_config_bool('miot_cloud_action') and self.device.cloud and self.device.local:
+            return 'local'
+        return None
 
     def other_transport(self, result):
         """The way to the lock that this command has not tried yet."""
@@ -441,6 +492,8 @@ class MomentaryLockEntity(LockEntity):
     single meaningful tap.
     """
     _unlisten = None
+    _opening = None
+    _tapped_again = False
 
     def on_init(self):
         self._attr_available = True
@@ -479,8 +532,20 @@ class MomentaryLockEntity(LockEntity):
         return await self.async_unlock(**kwargs)
 
     async def async_unlock(self, **kwargs):
+        """Taps made while the door is being opened share that opening. If it fails
+        they get it tried once more, rather than being lost or opening twice."""
+        if self._opening and not self._opening.done():
+            self._tapped_again = True
+        else:
+            self._tapped_again = False
+            self._opening = asyncio.ensure_future(self.async_unlatch(**kwargs))
+        return await asyncio.shield(self._opening)
+
+    async def async_unlatch(self, **kwargs):
         self.cancel_relock()
         success = await self.async_run_action(self._act_unlock, 'unlock', **kwargs)
+        if not success and self._tapped_again:
+            success = await self.async_run_action(self._act_unlock, 'unlock', **kwargs)
         if not success:
             self.relock()
         else:

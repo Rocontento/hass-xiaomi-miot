@@ -5,6 +5,8 @@ import re
 from typing import TYPE_CHECKING, Optional, Callable
 from datetime import timedelta
 from functools import cached_property
+
+import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.const import CONF_HOST, CONF_TOKEN, CONF_MODEL, CONF_USERNAME, EntityCategory
 from homeassistant.util import dt
@@ -1281,7 +1283,9 @@ class Device(CustomConfigHelper):
                     result['out'] = action.out_values(result['out'])
             result = MiotResult(result or {})
             result.updater = updater
-        except (DeviceException, MiCloudException) as exc:
+        except (DeviceException, MiCloudException, aiohttp.ClientError, OSError) as exc:
+            # The last two are what having no internet looks like. Raised, they would
+            # end the command here, with the LAN never tried.
             self.log.warning('Call miot action %s over the %s failed: %s', pms, updater, exc)
             return MiotResult({}, code=-1, error=str(exc), updater=updater)
         except (TypeError, ValueError) as exc:
