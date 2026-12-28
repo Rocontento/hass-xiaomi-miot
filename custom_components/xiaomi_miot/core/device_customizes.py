@@ -2470,12 +2470,14 @@ DEVICE_CUSTOMIZES = {
     # seconds, so the unlock action is also what Home Assistant calls "open" (unlatch).
     'xiaomi.lock.d100e': {
         # The state is read from the cloud. Xiaomi keeps the last values the lock
-        # reported, so a read is answered from there and never wakes the lock.
+        # reported and answers from there, without waking the lock, except for the
+        # ones it has no value for: see `exclude_miot_properties` below.
         #
         # A command is different: over either transport it has to reach the lock
-        # itself, through the same power saving wifi radio. The cloud only adds
-        # a hop to xiaomi's servers and back. So opening goes over the LAN first,
-        # where it took 0.7s the one time the logs caught it, and locking stays on
+        # itself, through the same power saving wifi radio. The lock keeps its
+        # connection to the cloud open, while a packet over the LAN can find the
+        # radio asleep and be lost. Openings can still be tried over the LAN first,
+        # which the `Open over LAN first` switch turns off, and locking stays on
         # the cloud. `LockEntity.async_lock_action` moves a command to the other
         # transport when it cannot get through, in both directions, and the lock
         # publishes `last_transport` and `last_duration` for each one.
@@ -2511,11 +2513,17 @@ DEVICE_CUSTOMIZES = {
         'select_properties': 'lock_information.lock_type,alarm.warning_tone,alarm.alarm_tone,'
                              'alarm.warring_time,keypad_management.error_tip',
         'button_actions': 'emergency_unlock,ble_lock,ble_unlock,check_lock_mah,check_keypad_mah',
-        # Reading from the cloud does not wake the lock, so there is nothing left
-        # to ration and the whole spec can go back to the default interval. The
-        # split into a fast chunk and a slow one existed only to keep the radio
-        # quiet, and it kept the state a quarter of an hour behind for its
-        # trouble.
+        # The cloud holds no value for these and asks the lock itself every time
+        # (they come back with a `net_cost`, and an `updateTime` of right now). One
+        # of them in the poll is a radio round trip a minute, out of the batteries,
+        # and it gets in the way of an opening. All but a few are for the keypad.
+        'exclude_miot_properties': 'lock_information.wifi_data,battery.keypad_*,keyboard.ble_signal,'
+                                   'user_management.finger_input_step,'
+                                   'notice_management.user_notice_status,keypad_management.*',
+        # The rest is answered by the cloud and does not wake the lock, so it is
+        # read at the default interval. The split into a fast chunk and a slow one
+        # existed only to keep the radio quiet, and it kept the state a quarter of
+        # an hour behind for its trouble.
         #
         # Inherited from `*.lock.*`: a cloud poll for bluetooth lock events, which
         # this wifi lock does not emit. It only tied the lock back to the internet.

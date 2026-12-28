@@ -63,6 +63,28 @@ async def test_the_whole_spec_is_read_at_once_on_the_default_interval(
     assert {LOCK_STATE, DOOR_STATE, LOCK_MAH} <= props
 
 
+async def test_the_poll_only_asks_for_what_the_cloud_already_holds(
+    hass, make_device, load_miot_spec
+):
+    """Seen on a real lock: the cloud has no value for these, so it forwards the
+    read, and each poll wakes the lock up to answer it."""
+    answered_by_the_lock = {
+        "prop.19.11",  # wifi-data
+        "prop.21.2", "prop.21.4", "prop.21.6",  # keypad battery
+        "prop.23.13",  # ble-signal
+        "prop.24.28",  # finger-input-step
+        "prop.28.6",  # user-notice-status
+        "prop.29.1", "prop.29.2", "prop.29.3", "prop.29.4", "prop.29.5", "prop.29.6",
+    }
+    device = model_device(make_device, load_miot_spec)
+    props = props_of((await coordinators(device))["miot_status"])
+
+    assert not props & answered_by_the_lock
+    # The other 28 of the 41 readable ones, `alarm.warning_tone` included.
+    assert len(props) == 28
+    assert "prop.25.1" in props
+
+
 async def test_a_command_refreshes_the_state(hass, make_device, load_miot_spec):
     device = model_device(make_device, load_miot_spec)
     await coordinators(device)
