@@ -100,6 +100,53 @@ async def test_a_slow_lan_is_overtaken_by_the_cloud(door):
     assert cancelled == ["local"]
 
 
+def lock_that_voids_older_secrets(entity, *, cloud_delay):
+    """As the d100e does: only the last secret it handed out is accepted."""
+    calls, issued = [], []
+
+    async def call_action(siid, aiid, params=None, **kwargs):
+        via = "local" if kwargs.get("local") else "cloud"
+        calls.append((aiid, via))
+        if aiid == GET_LOCKMSG:
+            issued.append(f"secret-{len(issued)}")
+            secret = issued[-1]
+            if len(issued) == 1:
+                await asyncio.sleep(cloud_delay)
+            elif len(issued) == 2:
+                await asyncio.sleep(NEVER)
+            return MiotResult({"code": 0, "out": [secret, 1, "ok"]}, updater=via)
+        accepted = params == [issued[-1]]
+        return MiotResult({"code": 0, "out": [int(accepted), "msg"]}, updater=via)
+
+    entity.device.async_call_action = call_action
+    return calls
+
+
+async def test_a_secret_voided_by_the_second_read_is_read_again(door):
+    calls = lock_that_voids_older_secrets(door, cloud_delay=0.05)
+    assert await asyncio.wait_for(door.async_unlock(), 1) is True
+    assert calls == [
+        (GET_LOCKMSG, "cloud"),
+        (GET_LOCKMSG, "local"),
+        (UNLOCK, "cloud"),  # refused, the lan read voided its secret
+        (GET_LOCKMSG, "cloud"),
+        (UNLOCK, "cloud"),
+    ]
+
+
+async def test_a_refusal_without_a_second_read_is_final(door):
+    calls = []
+
+    async def call_action(siid, aiid, params=None, **kwargs):
+        calls.append(aiid)
+        out = ["s3cret", 1, "ok"] if aiid == GET_LOCKMSG else [0, "err"]
+        return MiotResult({"code": 0, "out": out}, updater="cloud")
+
+    door.device.async_call_action = call_action
+    assert await door.async_unlock() is False
+    assert calls == [GET_LOCKMSG, UNLOCK]
+
+
 async def test_nothing_is_sent_when_neither_answers(door):
     calls, _ = answers(door, cloud=(0.05, False), local=(0.05, False))
     assert await door.async_unlock() is False

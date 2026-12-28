@@ -86,6 +86,7 @@ class LockEntity(XEntity, BaseEntity):
     _transport = None
     _preferred = None
     _secret_failure = None
+    _overlapped = False
 
     def on_init(self):
         self._attr_available = self.device.available
@@ -186,6 +187,7 @@ class LockEntity(XEntity, BaseEntity):
         # Each command is a sequence of calls sharing one short lived secret, so
         # the transport is chosen once and the rest of the sequence follows it.
         self._transport = None
+        self._overlapped = False
         # Where the command is tried first. It still moves to the other transport
         # if it cannot get through, this only decides which one gets the first go.
         self._preferred = (
@@ -217,6 +219,12 @@ class LockEntity(XEntity, BaseEntity):
         params = self.action_params(action, key, code)
         result = await self.async_lock_action(action, params)
         outs, rejected = self.action_result(action, result)
+        if rejected and self._overlapped and (code := await self.async_read_secret()) is not None:
+            # A secret is void as soon as the lock hands out another, and it was
+            # asked for two. The lock said no, so nothing moved: once more, with a
+            # secret of its own, over the transport that is answering.
+            result = await self.async_lock_action(action, self.action_params(action, key, code))
+            outs, rejected = self.action_result(action, result)
         # The miot call can succeed while the lock itself refuses the action,
         # eg. when it does not accept the secret sent as the action input.
         success = bool(result) and result.is_success and not rejected
@@ -368,8 +376,8 @@ class LockEntity(XEntity, BaseEntity):
     async def async_call_secret(self, params, kwargs, other):
         """Read the secret, asking the `other` transport too if the first is slow.
 
-        Only the secret read may be on both transports at once: it changes nothing
-        on the lock. The command is then sent once, over the one that answered. The
+        Only the secret read may be on both transports at once: it moves nothing on
+        the lock, at worst it voids the secret handed out before. The command is then sent once, over the one that answered. The
         head start keeps the lock's wifi radio asleep whenever the cloud is quick.
         """
         first = asyncio.ensure_future(self.async_call_action(self._act_secret, params, **kwargs))
@@ -382,6 +390,7 @@ class LockEntity(XEntity, BaseEntity):
                 '%s: No secret over the first transport yet, asking over the %s',
                 self.entity_id, other,
             )
+            self._overlapped = True
             calls.append(asyncio.ensure_future(
                 self.async_call_action(self._act_secret, params, **self.transport_kwargs(other))
             ))
