@@ -133,6 +133,14 @@ class LockEntity(XEntity, BaseEntity):
             'secret_action': self._act_secret.full_name if self._act_secret else None,
         })
 
+    @property
+    def available(self):
+        # A failed poll greys the whole device out, and Home Assistant skips the
+        # unavailable entities a service is called on. The state may well come from
+        # the cloud while the door opens over the LAN, so a lock that still has a
+        # LAN connection keeps taking commands with the cloud down.
+        return self._attr_available or bool(self.device.local)
+
     def find_state_converter(self):
         """The lock state property is not always in the service the entity is built from."""
         names = self.custom_config_list('lock_state_property') or ['lock_state', 'state']
